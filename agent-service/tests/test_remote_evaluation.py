@@ -10,7 +10,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from app.core.config import APP_ROOT
 from app.evaluation.remote_dataset import (
-    RemoteInputs, RemoteEvaluationTarget, evaluate_operational,
+    RemoteInputs, RemoteReference, RemoteEvaluationTarget, evaluate_operational,
     remote_fingerprint, validate_remote_examples,
 )
 
@@ -32,6 +32,43 @@ class RemoteEvaluationTests(unittest.TestCase):
         self.assertEqual(len(messages), 2)
         self.assertIn('3000', messages[-1])
         self.assertEqual(set(case.inputs), {'messages'})
+
+    def test_extended_reference_fields_are_complete_in_all_ten_cases(self):
+        fields = {'risk_level', 'expected_route', 'required_facts', 'forbidden_claims',
+                  'source_version', 'source_location', 'expected_evidence'}
+        for example in self.examples():
+            reference = RemoteReference.model_validate(example.outputs)
+            for name in fields:
+                self.assertTrue(getattr(reference, name), (reference.case_id, name))
+            self.assertEqual(set(example.inputs), {'messages'})
+        waiting = next(item for item in self.examples() if item.outputs['case_id'] == 'rag_waiting')
+        self.assertEqual(waiting.outputs['expected_route'], 'evidence_required')
+        self.assertTrue(waiting.outputs['source_version'].startswith('sha256:'))
+
+    def test_legacy_six_column_dataset_remains_valid(self):
+        legacy = {'case_id', 'category', 'expected_points', 'forbidden_behaviors', 'reference_evidence'}
+        examples = self.examples()
+        for example in examples:
+            example.outputs = {key: value for key, value in example.outputs.items() if key in legacy}
+        validate_remote_examples(examples)
+        reference = RemoteReference.model_validate(examples[0].outputs)
+        self.assertIsNone(reference.risk_level)
+        self.assertIsNone(reference.required_facts)
+
+    def test_invalid_extended_reference_values_are_rejected(self):
+        for name, value in [('risk_level', 'urgent'), ('expected_route', 'unknown'),
+                            ('required_facts', ''), ('expected_evidence', '   '),
+                            ('unexpected_field', 'not allowed')]:
+            example = self.examples()[0]
+            example.outputs[name] = value
+            with self.subTest(field=name), self.assertRaises(ValueError):
+                validate_remote_examples([example])
+
+    def test_all_extended_fields_are_rejected_in_agent_inputs(self):
+        example = self.examples()[0]
+        for name, value in example.outputs.items():
+            with self.subTest(field=name), self.assertRaises(ValueError):
+                RemoteInputs.model_validate({**example.inputs, name: value})
 
     def test_bad_json_and_reference_leakage_are_rejected(self):
         for value in ('not json', '{"messages": []}', '[]', '[" "]', '[{"role":"user"}]'):
@@ -81,6 +118,12 @@ class RemoteEvaluationTests(unittest.TestCase):
         original = remote_fingerprint(examples)
         self.assertEqual(original, remote_fingerprint(list(reversed(examples))))
         examples[0].outputs['expected_points'] += '新增要求'
+        self.assertNotEqual(original, remote_fingerprint(examples))
+
+    def test_fingerprint_detects_extended_rubric_changes(self):
+        examples = self.examples()
+        original = remote_fingerprint(examples)
+        examples[0].outputs['risk_level'] = 'critical'
         self.assertNotEqual(original, remote_fingerprint(examples))
 
 

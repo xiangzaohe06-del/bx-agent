@@ -83,7 +83,16 @@ class SupervisorSettings(EnvSettings):
     """限制每轮子Agent委派次数，防止循环调用。"""
     max_delegations: int = Field(alias="SUPERVISOR_MAX_DELEGATIONS", default=3, ge=1, le=10)
 
+class HarnessSettings(EnvSettings):
+    max_seconds: float = Field(alias="HARNESS_MAX_SECONDS", default=180, gt=0)
+    max_model_calls: int = Field(alias="HARNESS_MAX_MODEL_CALLS", default=16, ge=1)
+    max_tool_calls: int = Field(alias="HARNESS_MAX_TOOL_CALLS", default=8, ge=1)
+    max_tokens: int = Field(alias="HARNESS_MAX_TOKENS", default=240000, ge=1)
+    max_same_tool_calls: int = Field(alias="HARNESS_MAX_SAME_TOOL_CALLS", default=1, ge=1)
+    model_output_tokens: int = Field(alias="HARNESS_MODEL_OUTPUT_TOKENS", default=2400, ge=1)
+
 class RAGSettings(EnvSettings):
+    rerank_enabled: bool = Field(alias="RAG_RERANK_ENABLED", default=True)
     """RAG相关配置"""
     mineru_token: str = Field(alias="MINERU_TOKEN")
     milvus_host: str = Field(alias="MILVUS_HOST", default="127.0.0.1")
@@ -106,6 +115,7 @@ class Settings(BaseSettings):
     logging: LoggingSettings = Field(default_factory=LoggingSettings)
     context: ContextSettings = Field(default_factory=ContextSettings)
     supervisor: SupervisorSettings = Field(default_factory=SupervisorSettings)
+    harness: HarnessSettings = Field(default_factory=HarnessSettings)
     rag: RAGSettings = Field(default_factory=RAGSettings)
 
 # 项目启动直接初始化

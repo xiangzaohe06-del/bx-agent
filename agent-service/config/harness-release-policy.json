@@ -1,0 +1,12 @@
+{
+  "version": "rule-regression-v1",
+  "min_cases": 5,
+  "min_repetitions": 3,
+  "expected_case_ids": ["greeting", "insurance_followup", "budget_update", "human_handoff_boundary", "darwin_waiting_period"],
+  "required_metrics": {"execution_complete": 1, "cleanup_complete": 1, "public_reply_clean": 1, "response_rules": 1, "workflow_rules": 1},
+  "category_metrics": {"rag": {"tool_evidence": 1}},
+  "max_regressions": 0,
+  "max_blocked_rate": 0,
+  "max_mean_token_ratio": 1.2,
+  "max_p95_latency_ratio": 1.2
+}

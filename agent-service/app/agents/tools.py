@@ -7,11 +7,12 @@ from fastapi.encoders import jsonable_encoder
 from app.infra.database import AsyncSessionFactory
 from app.modules.product.models import Product
 from app.modules.product.service import ProductService
+from app.harness.evidence import tool_execution, register_products, register_clauses
 if TYPE_CHECKING:
     from app.rag.models import ParentChunk
 
 
-@tool
+@tool(response_format="content_and_artifact")
 async def query_candidate_products(
     categories: list[str],
     premium_min: Decimal | None = None,
@@ -26,19 +27,22 @@ async def query_candidate_products(
         limit_per_category: 每个险种最多返回的产品数量，可选参数，默认5。
     """
 
-    async with AsyncSessionFactory() as session:
-        # 1.初始化Service
-        service = ProductService(session)
-        # 2.调用Service，得到候选产品
-        products: list[Product] = await service.list_candidates(
-            categories,
-            premium_min,
-            limit_per_category
-        )
-        # 3.返回给AI，最好把Product处理成json返回，json就是字符串
-        return jsonable_encoder(products)
+    with tool_execution("query_candidate_products", {
+        "categories": categories, "premium_min": str(premium_min) if premium_min is not None else None,
+        "limit_per_category": limit_per_category,
+    }) as execution:
+        async with AsyncSessionFactory() as session:
+            service = ProductService(session)
+            products: list[Product] = await service.list_candidates(
+                categories, premium_min, limit_per_category
+            )
+            data = jsonable_encoder(products)
+            evidence = register_products(execution, data)
+            # 模型看到可引用ID，完整账本由工具代码独立保存。
+            return [{**product, "evidence_id": item["evidence_id"]}
+                    for product, item in zip(data, evidence)], {"evidence": evidence}
 
-@tool
+@tool(response_format="content_and_artifact")
 async def retrieve_insurance_clause(
     query: str,
     k: int,
@@ -53,15 +57,17 @@ async def retrieve_insurance_clause(
     """
 
     # 1.导入Retriever
-    from app.rag import retriever
+    with tool_execution("retrieve_insurance_clause", {
+        "query": query, "k": k, "product_id": product_id,
+    }) as execution:
+        from app.rag import retriever
 
-    # 2.检索
-    chunks: list[ParentChunk] = await retriever.retrieve(query, k, product_id)
-
-    # 3.把查询到的ParentChunk变成字符串
-    results = [
-        f"section_path: {chunk.section_path}\n content:{chunk.content}"
-        for chunk in chunks
-    ]
-
-    return results
+        chunks, trace = await retriever.retrieve_with_trace(query, k, product_id)
+        evidence = register_clauses(execution, chunks)
+        results = [
+            f"evidence_id: {item['evidence_id']}\nproduct_id: {item['product_id']}\n"
+            f"section_path: {item['section_path']}\n content:{item['text']}"
+            for item in evidence
+        ]
+        # 原有阶段Trace保持独立，模型不接收召回候选或评分标准。
+        return results, {"retrieval_trace": trace, "evidence": evidence}

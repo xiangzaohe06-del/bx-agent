@@ -67,4 +67,6 @@ tmp/
 !/agent-service/data/evaluation/
 /agent-service/data/evaluation/*
 !/agent-service/data/evaluation/insurance_baseline_v1.json
+!/agent-service/data/evaluation/insurance_baseline_v2.json
 !/agent-service/data/evaluation/insurance_langsmith_v1.csv
+!/agent-service/data/evaluation/insurance_rag_evidence_v1.json

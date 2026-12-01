@@ -46,7 +46,7 @@ class ContextPersistenceTests(unittest.IsolatedAsyncioTestCase):
         async def decide(state):
             if state.get("worker_results"):
                 return SupervisorDecision(next_agent="FINISH")
-            return SupervisorDecision(next_agent="recommendation_plan", task="确认最新预算和保障期限")
+            return SupervisorDecision(next_agent="direct_response", task="确认最新预算和保障期限")
 
         async def respond(state):
             return AIMessage("已确认，预算5000元，保障至70岁。")

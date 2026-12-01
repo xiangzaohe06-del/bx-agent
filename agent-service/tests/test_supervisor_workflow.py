@@ -19,6 +19,13 @@ from app.agents.chitchat import init_chitchat_agent
 from app.core.config import settings
 from app.modules.chat.service import ChatService
 from app.modules.chat.schema import ChatRequest
+from app.harness.evidence import tool_execution, register_evidence
+
+
+def register_test_evidence():
+    # 工作流单测替换外部业务查询，仍使用真实的程序证据登记入口。
+    with tool_execution("retrieve_insurance_clause", {"product_id": 1}) as execution:
+        return register_evidence(execution, kind="clause", product_id=1, text="测试产品条款依据")
 
 
 class SupervisorWorkflowTests(unittest.IsolatedAsyncioTestCase):
@@ -32,6 +39,8 @@ class SupervisorWorkflowTests(unittest.IsolatedAsyncioTestCase):
             "structured_response": WorkerResult(status="completed", result="产品查询结果", sources=["产品1"]),
             "messages": [AIMessage("内部草稿，不应展示")],
         }))
+        self.advisor.ainvoke.side_effect = self.worker_with_evidence
+        self.verifier = SimpleNamespace(verify=AsyncMock(return_value=[]))
         self.chitchat = SimpleNamespace(ainvoke=AsyncMock(return_value={
             "messages": [AIMessage("内部闲聊建议")], "chitchat_count": 1,
         }))
@@ -39,10 +48,19 @@ class SupervisorWorkflowTests(unittest.IsolatedAsyncioTestCase):
     def decision(self, task="查询产品", agent="recommendation_plan"):
         return SupervisorDecision(next_agent=agent, task=task)
 
+    async def worker_with_evidence(self, *args):
+        output = self.advisor.ainvoke.return_value
+        result = output.get("structured_response")
+        if isinstance(result, WorkerResult) and result.status == "completed" and not result.missing_fields:
+            result = result.model_copy(update={"evidence_ids": [register_test_evidence()["evidence_id"]]})
+            return {**output, "structured_response": result}
+        return output
+
     async def graph(self, **kwargs):
         return await init_insurance_agent(
             InMemorySaver(), supervisor=self.supervisor, advisor=self.advisor,
             chitchat=kwargs.get("chitchat", self.chitchat), summary=False,
+            verifier=self.verifier,
         )
 
     async def run_graph(self, graph, text="帮我查询重疾险"):
@@ -167,7 +185,9 @@ class SupervisorWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         async def worker(state):
             draft = await FakeListChatModel(responses=["内部草稿不能展示"]).ainvoke(state["messages"])
-            return {"structured_response": WorkerResult(status="completed", result="已查到产品"), "messages": [draft]}
+            evidence = register_test_evidence()
+            return {"structured_response": WorkerResult(status="completed", result="已查到产品",
+                                                        evidence_ids=[evidence["evidence_id"]]), "messages": [draft]}
 
         self.supervisor.respond.side_effect = respond
         self.advisor = RunnableLambda(worker)
@@ -179,7 +199,8 @@ class SupervisorWorkflowTests(unittest.IsolatedAsyncioTestCase):
             )]
         visible = [event.data for event in events if event.event == "message"]
         self.assertEqual("".join(visible), "最终客服回复")
-        self.assertGreater(len(visible), 1)
+        # 核查前不向SSE发送模型增量，审核完成后只发布一次完整答案。
+        self.assertEqual(len(visible), 1)
         self.assertEqual(events[-1].event, "done")
         saved_messages = archive.call_args.args[1]
         self.assertEqual([message.text for message in saved_messages], ["查询重疾险", "最终客服回复"])
@@ -235,9 +256,16 @@ class SupervisorWorkflowTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_recoverable_failure_can_retry_then_finish_after_success(self):
         self.supervisor.decide.side_effect = [self.decision(), self.decision("换用章节编号补查")]
-        self.advisor.ainvoke.side_effect = [TimeoutError("private-api-response"), {
-            "structured_response": WorkerResult(status="completed", result="查询成功", sources=["2.3.1"]),
-        }]
+        attempts = 0
+
+        async def retry_worker(*args):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise TimeoutError("private-api-response")
+            return await self.worker_with_evidence()
+
+        self.advisor.ainvoke.side_effect = retry_worker
         state = await self.run_graph(await self.graph())
         self.assertEqual(self.supervisor.decide.await_count, 2)
         self.assertEqual(self.advisor.ainvoke.await_count, 2)

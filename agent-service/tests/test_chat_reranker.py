@@ -41,6 +41,14 @@ class RerankerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.ranker.rerank('question', self.documents[:1], 3), self.documents[:1])
         self.ranker._model.ainvoke.assert_not_called()
 
+    async def test_status_distinguishes_model_sorting_from_fallback(self):
+        self.ranker._model.ainvoke.return_value = RerankResult(indices=[1, 0, 2])
+        _, status = await self.ranker.rerank_with_status('question', self.documents, 2)
+        self.assertEqual(status['status'], 'applied')
+        self.ranker._model.ainvoke.side_effect = TimeoutError('must not be copied into trace')
+        _, status = await self.ranker.rerank_with_status('question', self.documents, 2)
+        self.assertEqual(status, {'status': 'fallback', 'error_type': 'TimeoutError'})
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

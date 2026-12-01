@@ -18,10 +18,11 @@ from app.evaluation.runner import EvaluationTarget, evaluation_agent, evaluation
 
 def arguments():
     parser = argparse.ArgumentParser(description="本机运行客服测评，结果上传LangSmith，不需要启动前端或后端HTTP服务")
-    parser.add_argument("--dataset", type=Path, default=APP_ROOT / "data/evaluation/insurance_baseline_v1.json")
+    parser.add_argument("--dataset", type=Path, default=APP_ROOT / "data/evaluation/insurance_baseline_v2.json")
     parser.add_argument("--prepare-only", action="store_true", help="只创建或检查题库，不调用模型")
     parser.add_argument("--case", action="append", dest="case_ids", help="只执行指定case_id，可重复传入")
     parser.add_argument("--timeout", type=int, default=180, help="每个用例超时秒数，默认180")
+    parser.add_argument("--repetitions", type=int, default=1, help="每题重复次数，版本准入建议至少3次")
     return parser.parse_args()
 
 
@@ -30,6 +31,9 @@ async def main(args):
     dataset = load_dataset(args.dataset)
     if args.timeout <= 0:
         raise ValueError("超时秒数必须大于0")
+    repetitions = getattr(args, "repetitions", 1)
+    if repetitions < 1:
+        raise ValueError("repetitions必须大于0")
     if args.case_ids and set(args.case_ids) - {case.case_id for case in dataset.cases}:
         raise ValueError("指定的case_id不存在，请检查本地题库")
     if not os.environ.get("LANGSMITH_API_KEY"):
@@ -50,12 +54,12 @@ async def main(args):
         rows = []
         async with evaluation_agent() as agent:
             target = EvaluationTarget(agent, timeout_seconds=args.timeout)
-            # 单并发、每例一次；不使用模型评委，也不让测评触发PDF导入。
+            # 单并发、显式控制重复次数；规则基线不调用额外评委。
             experiment = await aevaluate(
                 target.run, data=examples, evaluators=[evaluate_rules], client=client,
                 experiment_prefix="insurance-baseline", metadata=metadata,
                 description="本机真实客服工作流的规则基线；业务回答仍需人工复核",
-                max_concurrency=1, num_repetitions=1, blocking=False,
+                max_concurrency=1, num_repetitions=repetitions, blocking=False,
                 disable_evaluator_tracing=True,
             )
             async for row in experiment:
@@ -66,6 +70,7 @@ async def main(args):
                 print(f"{'通过' if passed else '未通过'}：{example.metadata['title']}")
                 rows.append({
                     "case_id": example.metadata["case_id"], "title": example.metadata["title"],
+                    "category": next(case.category for case in dataset.cases if case.case_id == example.metadata["case_id"]),
                     "run_id": str(row["run"].id), "passed": passed,
                     "outputs": row["run"].outputs, "scores": scores,
                 })

@@ -33,7 +33,7 @@
 | 产品初筛 | 根据险种、目录最低保费等条件查询候选产品 |
 | 条款问答 | 检索指定产品的条款，结合返回的章节与正文组织回答 |
 | 会话管理 | 新建、查询、重命名、删除会话，并恢复历史消息 |
-| 流式回复 | 使用 SSE 将最终回复逐步发送给前端 |
+| 回复交付 | 使用 SSE 发送核查后的完整回复，内部草稿不向前端发送 |
 | 效果测评 | 使用固定题库执行完整 Agent，记录回答、工具调用、耗时和聊天模型用量 |
 
 产品目录中的最低保费是筛选信息，不能直接当作某位用户完整投保方案的实际报价。查询到条款也不等于已经完成核保或确认能够赔付。
@@ -83,9 +83,9 @@ flowchart TD
 2. 后端根据请求携带的用户标识检查会话归属。
 3. `ChatService`归档原有消息和本轮用户消息。
 4. LangGraph根据`thread_id`恢复该会话的执行状态。
-5. `prepare`清空上一轮内部任务结果，保留对话上下文；达到阈值时进行摘要。
+5. `prepare`更新结构化用户档案、编译任务契约并初始化本轮预算；`compact`在达到阈值时进行摘要。
 6. 主管判断本轮只需更新信息，选择`direct_response`。
-7. `respond`结合历史与最新修改生成回复。
+7. `compose`结合历史与最新修改生成内部草稿，`verify`判断是否需要依据核查；单纯信息更新走快速路径。
 8. 最终回复通过SSE发送给前端，并保存到聊天历史中。
 
 这类请求不需要先查产品或条款。若用户同时要求“预算改成3000元，并查询某款产品的等待期”，仍应进入保险顾问与检索流程。
@@ -101,24 +101,32 @@ flowchart TD
 | Supervisor主管 | 理解本轮任务、选择路由、检查子任务状态与停止条件 | 通过结构化决策指定下一步与具体任务 |
 | 保险顾问Agent | 根据用户需求查询候选产品、检索正式条款并形成内部结论 | 返回`WorkerResult`，包含状态、结论、缺失信息与来源 |
 | 闲聊子流程 | 处理普通聊天并引导回保险咨询 | 返回内部消息，由主工作流接续处理 |
-| `respond`回复节点 | 结合上下文与子流程结果形成公开答案 | 作为统一出口向前端发送最终回复 |
+| `compose`与`verify` | 生成内部答案草稿，并对需要依据的回答执行交付核查 | 未通过时最多补查一次，仍失败则返回未确认说明 |
+| `respond`回复节点 | 发布已核查的答案或固定说明 | 作为统一出口向前端发送最终回复，不再调用模型 |
 
 `respond`是回复节点，产品查询、条款检索是工具；它们与保险顾问Agent承担不同职责，不按名称简单累加为Agent数量。
 
 ```mermaid
 flowchart TD
-    Start([开始]) --> Prepare[prepare：准备状态]
-    Prepare --> Supervisor[supervisor：规则检查与必要的模型决策]
-    Supervisor -->|需求收集、确认、更新| Respond[respond：生成或返回最终回复]
+    Start([开始]) --> Prepare[prepare：事实、契约与预算]
+    Prepare --> Compact[compact：必要时压缩历史]
+    Compact --> Supervisor[supervisor：规则检查与必要的模型决策]
+    Supervisor -->|需求收集、确认、更新| Compose[compose：内部草稿]
     Supervisor -->|产品、条款、推荐咨询| Advisor[recommendation_plan：保险顾问]
     Supervisor -->|普通闲聊| Chitchat[chitchat：闲聊子流程]
-    Supervisor -->|固定能力说明或简单寒暄| Respond
+    Supervisor -->|固定能力说明或简单寒暄| Compose
     Advisor --> Supervisor
     Chitchat --> Supervisor
+    Supervisor -->|子任务证据通过或需要追问| Compose
+    Compose --> Verify[verify：交付核查]
+    Verify -->|通过或快速路径| Respond[respond：发布完整回复]
+    Verify -->|可修复且预算充足| Advisor
+    Verify -->|仍未通过| Safe[固定未确认说明]
+    Safe --> Respond
     Respond --> End([结束])
 ```
 
-`direct_response`是主管选择的一种路由结果，不是额外执行的子Agent节点。它会直接跳到`respond`。
+`direct_response`是主管选择的一种路由结果，不是额外执行的子Agent节点。它会跳到`compose`，普通信息更新无需调用依据审查模型；需要条款依据的请求会改为委派查询。
 
 ### 4.2 三个容易混淆的概念
 
@@ -130,7 +138,7 @@ flowchart TD
 
 进入`supervisor`节点，不一定会调用主管模型。该节点会先执行程序规则：
 
-- 子Agent返回`completed`：直接进入最终回复。
+- 子Agent返回`completed`：先检查真实工具执行及证据ID，再生成草稿并核查交付依据。
 - 子Agent返回`needs_user_input`：直接组织追问，等待用户补充。
 - 子流程发生递归上限错误：停止本轮自动重试。
 - 可重试失败：在委派上限、重复任务检查等约束下，才继续让主管决定是否补查。
@@ -146,7 +154,8 @@ flowchart TD
 | `status` | 已完成、需要用户补充，或执行失败 |
 | `result` | 任务结论 |
 | `missing_fields` | 尚缺的用户信息 |
-| `sources` | 实际查询到的来源线索 |
+| `sources` | 来源展示线索，不作为程序验收凭据 |
+| `evidence_ids` | 引用本次工具实际返回的证据ID，由程序核验 |
 
 这些结构定义在 [schemas.py](agent-service/app/agents/schemas.py)。内部结果用于组织最终回复，不直接拼接成用户聊天记录。
 
@@ -155,6 +164,73 @@ flowchart TD
 保险顾问可能产生工具调用、内部草稿和结构化结果。前端只应展示面向用户的最终答案。
 
 [ChatService](agent-service/app/modules/chat/service.py)按事件元数据过滤消息，只转发`respond`节点产生的公开回复，并排除内部摘要。固定寒暄和未接入能力的说明，也经过这个统一出口返回。
+
+### 4.5 运行时Harness：真实证据与交付前校验
+
+实现位于 [app/harness](agent-service/app/harness)。产品查询与条款检索在实际执行代码中登记证据，不从模型返回的`sources`、`messages`或额外JSON导入证据。每项记录包含随机`evidence_id`、本轮与子任务ID、工具调用ID、产品ID、正文及内容指纹；条款还记录父块、文档名和章节。内容指纹用于比对规范化正文，不代表原始PDF版本。
+
+保险顾问的`WorkerResult.evidence_ids`必须引用本次任务实际返回的证据。条款任务必须有条款证据，产品目录不能替代；其他产品的父块会被工具拒绝。不同请求的临时账本通过`ContextVar`隔离，每轮`prepare`清空上轮证据。工具观察记录区分`ok`、`empty`与`error`，不保存第三方异常正文。
+
+交付采用`compose → verify → respond`。`compose`生成的模型增量始终留在内部；`verify`对业务回答调用独立的结构化审查模型，核对事实支持、条件与问题对象，再由程序检查证据ID、轮次、产品、证据类型、正文指纹和逐字引文。仅`respond`发布最终完整文本，前端继续使用原有SSE接口。固定寒暄、能力说明和普通信息更新跳过审查模型。
+
+证据或答案校验失败最多触发一次有明确缺口的补查，同时受`SUPERVISOR_MAX_DELEGATIONS`限制；再次失败则返回固定未确认说明。审查超时、格式错误或服务异常直接安全结束，不放行草稿。审查调用默认超时30秒，输入序列化后超过100,000字符时拒绝核查，不截断后冒充完整验证。
+
+状态保存`delivery_status`（`pending`、`passed`、`blocked`或`not_required`）、`validation_history`及`verification_repair_count`，测评结果同步记录这些字段。语义审查仍依赖模型判断，不能保证零误判；结构化主管标记与关键词兜底也不能覆盖所有自然语言意图。真实模型的误拦截率、事实支持率和新增耗时需要通过固定题库重新测量。第10节历史实验发生在此次Harness改造前，不能作为当前版本效果。
+
+### 4.6 第二阶段：用户事实、任务契约与共享预算
+
+**用户事实**由 [facts.py](agent-service/app/harness/facts.py)在摘要之前从真实用户原文中提取，保存在当前会话检查点的`user_profile`。咨询预算、保障对象、保额和保障期限与不同家庭成员的年龄、部分健康情况分别保存；每项事实包含原话、消息ID、来源轮次、单位和确认状态。预算修正只覆盖预算，切换保障对象不复制旧对象的年龄和健康信息；年/月周期仅采用明确原话或已确认的原周期。模型建议、历史摘要、假设和疑问不会被确认为事实，歧义会进入`pending`及`fact_issues`。用户可明确清除预算。
+
+当前采用保守规则解析，支持常见中文表达和阿拉伯数字，不覆盖全部自然语言、所有健康情况或复杂指代。非人民币预算、年龄范围等需进一步确认。旧会话仅从尚存的真实用户原文迁移，无法从已压缩丢失的原文恢复缺失事实；档案不跨会话共享。`history`保留最近100次变更用于追溯，不重复送入每次模型调用。
+
+**任务契约**由 [contracts.py](agent-service/app/harness/contracts.py)编译到`task_contract`，保留原始请求、用户事实更新、各条款主题、显式产品ID、允许工具和验收规则。例如“预算改成3000，同时查等待期和宽限期”会保留事实更新和两个查询要求。主管可为未识别的业务请求补充通用查询要求，不能删除程序已识别的要求；产品查询不能绕过工具直接交付。审查器须逐项报告完成、需补充、真实空结果或未确认，代码检查是否遗漏、重复、引用错产品或用目录代替条款。模型仍负责判断证据是否在语义上支持每一项要求；确定性拆分只覆盖已列出的常见主题。
+
+**共享预算**由 [budget.py](agent-service/app/harness/budget.py)在所有执行节点统一保护。摘要、主管、顾问、工具内重排、答案生成与交付审查使用同一份时间、模型调用次数和Token账本；工具还有调用上限、契约权限和重复参数检查。超时、额度不足或重复查询会终止后续执行，发布固定说明，不再尝试模型补救。公开`respond`出口不调用模型，因此预算耗尽后仍能给出明确回复。新轮次重置预算，用户事实继续保留。
+
+| 配置项 | 默认值 | 含义 |
+| --- | --- | --- |
+| `HARNESS_MAX_SECONDS` | 180 | 本轮Graph执行总时间，跨节点连续计时 |
+| `HARNESS_MAX_MODEL_CALLS` | 16 | 本轮聊天模型调用总次数，含摘要、重排和审查 |
+| `HARNESS_MAX_TOOL_CALLS` | 8 | 本轮业务工具执行总次数，失败调用也占用次数 |
+| `HARNESS_MAX_TOKENS` | 240000 | 输入估算与输出上限的预留额度，有真实用量后结算 |
+| `HARNESS_MAX_SAME_TOOL_CALLS` | 1 | 相同工具及规范化参数在本轮最多执行次数 |
+| `HARNESS_MODEL_OUTPUT_TOKENS` | 2400 | 未单独指定时，每次模型调用的输出上限 |
+
+这些参数均有默认值，可按 [agent-service/.env.example](agent-service/.env.example)在本地环境覆盖。SDK隐式重试已关闭，重试由有界工作流管理。
+
+Token预算采用包含消息和工具schema的UTF-8字节数作保守输入估算，再预留最大输出；供应商返回用量后按聊天模型用量结算，缺失用量或失败调用保留整笔预留。它不等于精确计费上限，也不包含原生向量SDK的Token或金额；原生检索和向量调用仍受外层执行时间限制。预算在节点边界写入检查点，进程在节点中途崩溃时，尚未提交的调用计数不能完整恢复。
+
+评测记录新增`task_contract`、`execution_budget`和`fact_issues`，代码指纹覆盖三个新模块，实验元数据保留预算配置。离线回归见 [test_harness_phase2.py](agent-service/tests/test_harness_phase2.py)，涵盖跨轮更新、摘要恢复、契约漏项及跨阶段预算耗尽。
+
+### 4.7 Harness第三阶段：失败反馈、版本对照与规则回归准入
+
+[telemetry.py](agent-service/app/harness/telemetry.py)在公开回复出口生成`run_summary`，与Graph状态一起写入PostgreSQL检查点，并输出`harness_run_summary`结构化日志事件。摘要只保留轮次ID、版本指纹、交付状态、失败类别、修复次数和资源计数，不复制用户问题、健康信息、条款原文或第三方异常正文。当前状态下一轮会重置；历史检查点和运行日志按原有生命周期保留，没有新增永久审计表或后台定时任务。
+
+诊断类别包括：工具错误、检索为空、子任务失败、子任务证据被拒、交付被拒、审查器不可用、事实待确认、时间/Token/调用预算耗尽、重复工具查询、契约权限违规与未分类阻断。成功补查前出现的问题仍保留在摘要中；“检索为空”或“事实待确认”也可能是正常咨询过程，不能仅凭类别计数判断回答错误。摘要明确标记`quality_status=not_measured_by_runtime_summary`，实际业务质量仍由独立评分判断。
+
+[versioning.py](agent-service/app/harness/versioning.py)定义Harness版本`3.0.0`，生成源码、非凭据配置、依赖版本及Python版本共同决定的`runtime_id`。模型、摘要参数、预算、重排配置或源码改变都会留下可比较标识；不采集API Key、数据库密码或完整环境变量。运行时标识在Graph初始化时固定，评测报告记录同口径的`harness_manifest`；逐轮实际标识与报告不一致时拒绝准入。
+
+[check_harness_release.py](agent-service/scripts/check_harness_release.py)只读取已经生成的两份JSON报告，不初始化模型、数据库或LangSmith。它检查：题库和评分口径一致、评分完整且达标、用例和重复次数一致、没有超限退化、阻断率不超限、Token与P95耗时不超过策略规定增幅。缺失评分不算0，缺失用量不算免费；空报告、旧版缺字段报告、重复评分、版本混用与观察到的共同章节内容变化均不能放行。对共同章节的检查不代表冻结或验证了整个知识库。
+
+仓库内 [harness-release-policy.json](agent-service/config/harness-release-policy.json)是**固定5题的规则回归策略**：每题至少3次，执行、清理、公开回复、表达规则和路由规则均须通过；条款题还要求工具证据通过。默认不允许评分退化或阻断，平均聊天Token和单题P95耗时最多增加20%。这只是小题库的工程门槛，不是生产业务准确率或模型审查准确率证明。
+
+原始v1题库作为历史记录保留。新增 [insurance_baseline_v2.json](agent-service/data/evaluation/insurance_baseline_v2.json)将需求追问和预算确认的预期路由更新为`direct_response`，与当前工作流一致；远端使用新名称`insurance-agent-baseline-v2`，不覆盖旧题库。`evaluate_agent`默认使用v2并支持`--repetitions`。
+
+在`agent-service`目录生成真实基线/候选报告时可运行以下命令（会调用已配置服务和模型，需先准备对应环境；本次代码回归未执行这些真实实验）：
+
+```powershell
+.venv/Scripts/python.exe -m scripts.evaluate_agent --repetitions 3
+```
+
+在基线版本与候选版本分别生成并保留报告后，进行离线准入检查：
+
+```powershell
+.venv/Scripts/python.exe -m scripts.check_harness_release --baseline data/evaluation/results/baseline.json --candidate data/evaluation/results/candidate.json --output data/evaluation/results/release-gate.json
+```
+
+退出码`0`表示通过指定策略，`1`表示未通过，`2`表示输入无效；可直接接入CI并阻止后续发布步骤，脚本本身不部署或合并代码。报告记录策略指纹、两组版本、失败类别统计、逐题退化、成本与耗时，方便据此修改上下文、工具或约束后重测。更换模型也应重新生成真实候选报告。
+
+若使用网页题库或模型语义评分，应通过`--policy`指定对应题目与必需评分键，例如要求`rag_faithfulness`、`rag_answer_correctness`和`rag_generation_judge_complete`。网页入口默认不等待服务端语义评分，缺失的业务分数不能用于准入；不得将运行完成率当作业务正确率。完整报告可能包含合成题目和工具正文，仍按现有规则保存在被Git忽略的`data/evaluation/results`目录。没有真实、可比的基线和候选报告时，不能宣称已通过发布准入。
 
 ## 5. RAG知识库如何建立
 
@@ -266,7 +342,7 @@ PostgreSQL保存产品目录、条款父块、会话与消息，并通过独立�
 
 测试用`AsyncMock`等替身替换模型或子Agent，让它们返回指定结果，再运行真实的图节点、条件判断和状态更新。
 
-例如：让子Agent固定返回`completed`，检查程序是否直接进入`respond`、有没有额外调用主管模型；让替身抛出递归错误，检查是否停止重试。
+例如：让子Agent返回`completed`并登记真实测试证据，检查是否进入交付核查、有没有额外调用主管模型；让替身抛出递归错误，检查是否停止重试。[test_harness.py](agent-service/tests/test_harness.py)还覆盖伪造来源、跨任务/跨轮证据、产品错配、目录冒充条款、审查失败、有限补查与SSE草稿隔离。
 
 这类测试验证“程序收到某种结果后如何处理”，不验证真实模型能否理解用户问题。相关文件见 [test_supervisor_workflow.py](agent-service/tests/test_supervisor_workflow.py)和 [test_conversation_context.py](agent-service/tests/test_conversation_context.py)。
 
@@ -302,6 +378,8 @@ Dataset关联的云端评委评分
 
 有回复不代表业务正确；评委给分也需要人工复核。LangSmith追踪树中的节点记录数包含图节点、模型包装、工具和解析器，不等于真实模型调用次数。
 
+第四阶段已实现可复用的重排off/on开关、固定题库快照与报告比较工具。2026年11月29日两道条款题各跑一次：两组必答事实正确性均为2/2，开启组Agent聊天token为19,425、关闭组16,078，累计耗时分别为37.9秒和30.4秒。查询与候选完全相同的配对数为0，且忠实度评分均校验失败，不能据此得出重排的全局因果结论；详见 [重排对照说明](部署指南.md#第四阶段重排开关对照)。
+
 ## 10. 已完成的调度优化与实测记录
 
 项目曾出现“用户只问还缺哪些信息，系统却安排产品推荐和反复条款查询”的情况。已完成两项调整：
@@ -314,6 +392,14 @@ Dataset关联的云端评委评分
 ### 10.1 十道题覆盖什么
 
 题库文件为 [insurance_langsmith_v1.csv](agent-service/data/evaluation/insurance_langsmith_v1.csv)，共五类，每类两题：
+
+题库保留十题，当前已由6列扩展为13列，增加风险等级、路径要求、必答事实、禁止结论、资料版本、原文位置和证据要求；字段定义与LangSmith导入方式见 [部署指南](部署指南.md#题库字段与评分约定)。下方历史实验使用当时的评分标准，新增字段尚未产生新的测评成绩。
+
+检索测评第一阶段已接入原始召回、重排保留结果和最终父块的结构化记录，并为两道条款题标注6个必要证据单元。SDK可自动计算Hit@10/5、MRR@10/5和证据覆盖率，规则与版本保存在仓库；实现及运行方式见 [检索测评说明](部署指南.md#第一阶段检索记录与固定证据评分)。已在第四阶段完成两组真实运行；小样本结果与限制见第四阶段说明。
+
+第二阶段已实现固定提示词的回答依据与正确性评估器：模型逐条判断，代码核查引文并计算忠实度、必答事实覆盖率与完整正确性。通过`--generation-eval`显式开启，评委异常不冒充质量分，评委用量单独记录。当前适用于两道条款题，已在第四阶段实测；正确性产生有效分数，忠实度因校验异常缺失；规则与费用范围见 [回答测评说明](部署指南.md#第二阶段回答有据与回答正确性)。
+
+第三阶段已实现材料相关比例与回答相关性：分阶段检查召回、重排和最终父块，去重后计算相关材料占比；完整覆盖回答句段，按长度统计切题内容比例。通过`--relevance-eval`开启，可与第二阶段共用一次Agent运行。已在第四阶段产生真实评分；公式、适用范围与调用预算见 [相关性测评说明](部署指南.md#第三阶段材料精确率与回答相关性)。
 
 | 类型 | 测试场景 | 检查重点 |
 | --- | --- | --- |

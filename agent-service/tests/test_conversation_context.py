@@ -117,7 +117,7 @@ class ConversationContextTests(unittest.IsolatedAsyncioTestCase):
         # 使用真实Supervisor主图和摘要，只替换模型及归档，验证公开上下文的恢复。
         middleware = self.middleware()
         supervisor = SimpleNamespace(
-            decide=AsyncMock(side_effect=[SupervisorDecision(next_agent="FINISH")] * 4),
+            decide=AsyncMock(side_effect=[SupervisorDecision(next_agent="direct_response")] * 4),
             respond=AsyncMock(side_effect=[AIMessage("正常回复"), AIMessage("正常回复")]),
         )
         advisor = SimpleNamespace(ainvoke=AsyncMock(return_value={
@@ -140,7 +140,7 @@ class ConversationContextTests(unittest.IsolatedAsyncioTestCase):
             saver, supervisor=supervisor, advisor=advisor, chitchat=advisor, summary=middleware
         )
         stream = await restored.astream_events(
-            {"messages": [HumanMessage("继续比较", id="u4")]}, config, version="v3"
+            {"messages": [HumanMessage("继续确认预算", id="u4")]}, config, version="v3"
         )
         visible = []
         async for event in stream:

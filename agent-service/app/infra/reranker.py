@@ -23,10 +23,15 @@ class ChatModelReranker:
         ).with_config({"tags": ["nostream"]})
 
     async def rerank(self, query: str, documents: list[Document], k: int) -> list[Document]:
+        ranked, _ = await self.rerank_with_status(query, documents, k)
+        return ranked
+
+    async def rerank_with_status(self, query: str, documents: list[Document], k: int):
+        """返回本次调用状态；不使用实例变量，避免并发查询相互覆盖。"""
         if not documents or k <= 0:
-            return []
+            return [], {"status": "skipped_empty"}
         if len(documents) == 1:
-            return documents[:k]
+            return documents[:k], {"status": "skipped_single"}
         try:
             result = await self._model.ainvoke([
                 SystemMessage(content=(
@@ -51,8 +56,8 @@ class ChatModelReranker:
             selected = set(result.indices)
             order = result.indices + [i for i in range(len(documents)) if i not in selected]
             logger.info("聊天模型重排完成，候选数=%s，返回数=%s", len(documents), min(k, len(documents)))
-            return [documents[index] for index in order[:k]]
+            return [documents[index] for index in order[:k]], {"status": "applied"}
         except Exception as exc:
             # 重排失败时保留基础检索能力，不因外部模型故障中断条款问答。
             logger.warning("聊天模型重排失败，使用原检索顺序，异常类型=%s", type(exc).__name__)
-            return documents[:k]
+            return documents[:k], {"status": "fallback", "error_type": type(exc).__name__}

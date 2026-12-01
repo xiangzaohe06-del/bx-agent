@@ -56,7 +56,7 @@ class ChatService:
                 # 内部摘要不属于客服回复，即使收到模型事件也不转发给前端。
                 if is_internal_message(data, metadata):
                     continue
-                # Supervisor统一对外回复，只转发respond节点，避免内部草稿混入SSE。
+                # compose/verify均为内部节点；respond只发布审核后的答案或固定说明。
                 if metadata.get("langgraph_node") != "respond":
                     continue
                 if isinstance(data, AIMessage):

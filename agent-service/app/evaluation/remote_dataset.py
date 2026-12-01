@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -31,6 +32,22 @@ class RemoteReference(BaseModel):
     expected_points: str = Field(min_length=1)
     forbidden_behaviors: str = Field(min_length=1)
     reference_evidence: str = ""
+    # 新字段可缺省，兼容已存在的六列网页题库；CSV扩展版填写全部字段。
+    risk_level: Literal["low", "medium", "high", "critical"] | None = None
+    expected_route: Literal["no_lookup_required", "evidence_required", "flexible"] | None = None
+    required_facts: str | None = Field(default=None, min_length=1)
+    forbidden_claims: str | None = Field(default=None, min_length=1)
+    source_version: str | None = Field(default=None, min_length=1)
+    source_location: str | None = Field(default=None, min_length=1)
+    expected_evidence: str | None = Field(default=None, min_length=1)
+
+    @field_validator("required_facts", "forbidden_claims", "source_version",
+                     "source_location", "expected_evidence")
+    @classmethod
+    def validate_reference_text(cls, value):
+        if value is not None and not value.strip():
+            raise ValueError("扩展参考字段不能仅包含空白；旧题库可省略该字段")
+        return value
 
 
 def validate_remote_examples(examples):
@@ -62,7 +79,9 @@ def make_evaluation_record(messages, outputs):
                                        for turn in turns)),
         "conversation": [{"turn": index + 1, "user": message,
                           "assistant": turns[index].get("answer", "") if index < len(turns) else "",
-                          "tools": turns[index].get("tools", []) if index < len(turns) else [],
+                          # 排名阶段保存在原始outputs供代码评估；不重复塞给语义评委烧token。
+                          "tools": [{key: value for key, value in tool.items() if key != "retrieval_trace"}
+                                    for tool in turns[index].get("tools", [])] if index < len(turns) else [],
                           "done": turns[index].get("done", False) if index < len(turns) else False}
                          for index, message in enumerate(messages)],
         "evidence_note": "tools为各轮真实工具回调；output_truncated=true表示证据被截断，不能据此断言原工具未返回某事实。",

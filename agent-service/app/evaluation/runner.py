@@ -9,6 +9,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 from langsmith import get_current_run_tree, tracing_context
 
 from app.core.config import APP_ROOT, settings
+from app.harness.versioning import runtime_manifest
 
 # 使用独立的测试用户，避免测评会话出现在正常用户的聊天列表中。
 EVALUATION_USER_ID = -9000001
@@ -69,6 +70,10 @@ class EvaluationTraceCollector(BaseCallbackHandler):
             text = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False, default=str)
             record["output"] = text[:30000]
             record["output_truncated"] = len(text) > 30000
+            artifact = getattr(output, "artifact", None)
+            if isinstance(artifact, dict) and isinstance(artifact.get("retrieval_trace"), dict):
+                # 结构化阶段数据独立保存，不依赖可能被截断的工具正文。
+                record["retrieval_trace"] = artifact["retrieval_trace"]
 
     def on_tool_error(self, error, *, run_id, **kwargs):
         record = self.tools.get(str(run_id))
@@ -88,7 +93,11 @@ def evaluation_metadata(dataset_sha256):
     digest = hashlib.sha256()
     for relative in ["app/agents/orchestrator.py", "app/agents/supervisor.py", "app/agents/insurance_advisor.py",
                      "app/agents/context.py", "app/agents/schemas.py", "app/agents/tools.py", "app/infra/llm.py",
-                     "app/infra/reranker.py", "app/infra/embeddings.py"]:
+                     "app/infra/reranker.py", "app/infra/embeddings.py", "app/rag/retriever.py",
+                     "app/infra/retrieval_trace.py", "app/evaluation/retrieval.py", "app/evaluation/generation.py",
+                     "app/evaluation/model_judge.py", "app/evaluation/relevance.py",
+                     "app/harness/evidence.py", "app/harness/validation.py", "app/harness/facts.py",
+                     "app/harness/contracts.py", "app/harness/budget.py"]:
         digest.update(relative.encode("utf-8"))
         digest.update((APP_ROOT / relative).read_bytes())
     return {
@@ -96,6 +105,9 @@ def evaluation_metadata(dataset_sha256):
         "chat_model": settings.llm.chat_model, "embedding_model": settings.rag.embedding_model,
         "milvus_collection": settings.rag.milvus_collection, "embedding_dimensions": settings.rag.embedding_dimensions,
         "max_delegations": settings.supervisor.max_delegations,
+        "harness_limits": settings.harness.model_dump(),
+        "harness_manifest": runtime_manifest(APP_ROOT, settings),
+        "measurement_version": "chatservice-e2e-v1",
         "evaluator_sha256": hashlib.sha256((APP_ROOT / "app/evaluation/evaluators.py").read_bytes()).hexdigest(),
         "evaluation_type": "rule_baseline", "target": "ChatService.chat_stream",
     }
@@ -184,6 +196,15 @@ class EvaluationTarget:
                         "workflow": state.get("active_workflow"),
                         "delegation_count": state.get("delegation_count", 0),
                         "workers": state.get("worker_results", []),
+                        "delivery_status": state.get("delivery_status"),
+                        "validation_history": state.get("validation_history", []),
+                        "verification_repair_count": state.get("verification_repair_count", 0),
+                        "evidence_ids": [e["evidence_id"] for e in state.get("evidence", [])],
+                        "task_contract": state.get("task_contract", {}),
+                        "execution_budget": state.get("execution_budget", {}),
+                        "fact_issues": state.get("fact_issues", []),
+                        "run_summary": state.get("run_summary", {}),
+                        "tool_observations": state.get("tool_observations", []),
                         "first_token_ms": first_token_ms,
                         "total_ms": round((perf_counter() - turn_started) * 1000),
                         # 按轮保存真实工具证据，不能用后续轮次的工具结果证明此前已查询。

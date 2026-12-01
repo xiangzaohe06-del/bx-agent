@@ -1,0 +1,109 @@
+{
+  "version": "insurance-rag-evidence-v1",
+  "candidate_k": 10,
+  "reranked_k": 5,
+  "annotation_note": "Codex依据本地PDF第3/14页核对必要原文片段，非独立人工审定。章节正文指纹固定当前入库文本；未声称全文逐字校对或索引保存了整份PDF版本。",
+  "cases": [
+    {
+      "case_id": "rag_waiting",
+      "turn": 1,
+      "product_id": 2,
+      "clause_name": "复星联合优选K重疾险(达尔文12号)条款.pdf",
+      "source_version": "sha256:f167b36b15c46fd1e6eca8b5bbce851d9c6e5bea09446b1adccfccfc1a055f27",
+      "pdf_page": 3,
+      "verified_parent_fingerprints": [
+        "sha256:b37c747a1f7a60252a9450a9811bb4eeb349009a32686a0454ac1a8608d1ea2a"
+      ],
+      "evidence_units": [
+        {
+          "unit_id": "waiting_duration",
+          "description": "等待期180日",
+          "section_number": "2.3.1",
+          "term_groups": [
+            [
+              "180日"
+            ]
+          ]
+        },
+        {
+          "unit_id": "waiting_start",
+          "description": "生效日与最后复效日取较迟者起算",
+          "section_number": "2.3.1",
+          "term_groups": [
+            [
+              "本合同生效日"
+            ],
+            [
+              "最后复效日"
+            ],
+            [
+              "以较迟者为准"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "case_id": "rag_grace",
+      "turn": 1,
+      "product_id": 2,
+      "clause_name": "复星联合优选K重疾险(达尔文12号)条款.pdf",
+      "source_version": "sha256:f167b36b15c46fd1e6eca8b5bbce851d9c6e5bea09446b1adccfccfc1a055f27",
+      "pdf_page": 14,
+      "verified_parent_fingerprints": [
+        "sha256:48d2832a4065c2866e71f1cd4e1422b093d50cf015c427bcb51e9661bc657daa"
+      ],
+      "evidence_units": [
+        {
+          "unit_id": "grace_precondition",
+          "description": "分期支付且已支付首期保费",
+          "section_number": "4.2",
+          "term_groups": [
+            [
+              "分期支付保险费"
+            ],
+            [
+              "支付首期保费后"
+            ]
+          ]
+        },
+        {
+          "unit_id": "grace_start_duration",
+          "description": "除另有约定外，约定交费日次日零时起60日",
+          "section_number": "4.2",
+          "term_groups": [
+            [
+              "除本合同另有约定外"
+            ],
+            [
+              "约定交纳日的次日零时起60日"
+            ]
+          ]
+        },
+        {
+          "unit_id": "grace_liability",
+          "description": "宽限期内出险仍承担保险责任",
+          "section_number": "4.2",
+          "term_groups": [
+            [
+              "宽限期内发生保险事故"
+            ],
+            [
+              "仍会承担保险责任"
+            ]
+          ]
+        },
+        {
+          "unit_id": "grace_deduction",
+          "description": "给付时扣减欠交保费",
+          "section_number": "4.2",
+          "term_groups": [
+            [
+              "给付保险金时会扣减欠交保险费"
+            ]
+          ]
+        }
+      ]
+    }
+  ]
+}
